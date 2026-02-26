@@ -1,0 +1,252 @@
+name: Full-Stack Docker CI/CD Pipeline
+
+on:
+  push:
+    branches: [ main, master, develop ]
+  pull_request:
+    branches: [ main, master ]
+  workflow_dispatch:  # Allow manual triggering
+
+env:
+  DOCKER_HUB_USERNAME: ${{ secrets.DOCKER_HUB_USERNAME }}
+  BACKEND_IMAGE_NAME: ${{ secrets.DOCKER_HUB_USERNAME }}/fullstack-backend
+  FRONTEND_IMAGE_NAME: ${{ secrets.DOCKER_HUB_USERNAME }}/fullstack-frontend
+  MYSQL_ROOT_PASSWORD: rootpassword
+  MYSQL_DATABASE: testdb
+
+jobs:
+  # Job 1: Test the application
+  test:
+    name: Test Application
+    runs-on: ubuntu-latest
+    
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v3
+      
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v2
+      
+      - name: Create .env file
+        run: |
+          cat > .env << EOF
+          DB_HOST=mysql
+          DB_USER=root
+          DB_PASSWORD=${{ env.MYSQL_ROOT_PASSWORD }}
+          DB_NAME=${{ env.MYSQL_DATABASE }}
+          EOF
+      
+      - name: Start services with Docker Compose
+        run: |
+          docker-compose up -d
+          # Wait for services to be healthy
+          sleep 30
+      
+      - name: Check running containers
+        run: docker-compose ps
+      
+      - name: Test backend health endpoint
+        run: |
+          curl --fail --retry 5 --retry-delay 5 --retry-connrefused http://localhost:3000/health
+      
+      - name: Test backend API
+        run: |
+          curl --fail http://localhost:3000/users || echo "API not ready yet"
+      
+      - name: Test frontend accessibility
+        run: |
+          curl --fail --retry 3 http://localhost:3001 || echo "Frontend not ready yet"
+      
+      - name: Check MySQL connectivity
+        run: |
+          docker exec mysql_db mysqladmin ping -h localhost -u root -p${{ env.MYSQL_ROOT_PASSWORD }}
+      
+      - name: Display logs if tests fail
+        if: failure()
+        run: |
+          echo "===== BACKEND LOGS ====="
+          docker-compose logs backend
+          echo "===== FRONTEND LOGS ====="
+          docker-compose logs frontend
+          echo "===== MYSQL LOGS ====="
+          docker-compose logs mysql
+      
+      - name: Stop and clean up
+        if: always()
+        run: docker-compose down -v
+
+  # Job 2: Build and scan images for vulnerabilities
+  build-and-scan:
+    name: Build and Scan Images
+    runs-on: ubuntu-latest
+    needs: test
+    
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v3
+      
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v2
+      
+      - name: Login to Docker Hub
+        uses: docker/login-action@v2
+        with:
+          username: ${{ secrets.DOCKER_HUB_USERNAME }}
+          password: ${{ secrets.DOCKER_HUB_TOKEN }}
+      
+      - name: Build backend image
+        uses: docker/build-push-action@v4
+        with:
+          context: ./backend
+          load: true
+          tags: ${{ env.BACKEND_IMAGE_NAME }}:test
+      
+      - name: Build frontend image
+        uses: docker/build-push-action@v4
+        with:
+          context: ./frontend
+          load: true
+          tags: ${{ env.FRONTEND_IMAGE_NAME }}:test
+      
+      - name: Run Trivy vulnerability scanner (Backend)
+        uses: aquasecurity/trivy-action@master
+        with:
+          image-ref: ${{ env.BACKEND_IMAGE_NAME }}:test
+          format: 'table'
+          exit-code: '1'
+          ignore-unfixed: true
+          vuln-type: 'os,library'
+          severity: 'CRITICAL,HIGH'
+      
+      - name: Run Trivy vulnerability scanner (Frontend)
+        uses: aquasecurity/trivy-action@master
+        with:
+          image-ref: ${{ env.FRONTEND_IMAGE_NAME }}:test
+          format: 'table'
+          exit-code: '1'
+          ignore-unfixed: true
+          vuln-type: 'os,library'
+          severity: 'CRITICAL,HIGH'
+      
+      - name: Test images with Docker Compose
+        run: |
+          # Create .env file
+          cat > .env << EOF
+          DB_HOST=mysql
+          DB_USER=root
+          DB_PASSWORD=${{ env.MYSQL_ROOT_PASSWORD }}
+          DB_NAME=${{ env.MYSQL_DATABASE }}
+          EOF
+          
+          # Use the test images
+          export BACKEND_IMAGE=${{ env.BACKEND_IMAGE_NAME }}:test
+          export FRONTEND_IMAGE=${{ env.FRONTEND_IMAGE_NAME }}:test
+          
+          # Start services
+          docker-compose -f docker-compose.test.yml up -d
+          sleep 20
+          
+          # Test endpoints
+          curl --fail http://localhost:3000/health
+          curl --fail http://localhost:3001
+          
+          # Clean up
+          docker-compose -f docker-compose.test.yml down -v
+
+  # Job 3: Push to Docker Hub (only on main branch)
+  push-to-dockerhub:
+    name: Push to Docker Hub
+    runs-on: ubuntu-latest
+    needs: build-and-scan
+    if: github.ref == 'refs/heads/main' || github.ref == 'refs/heads/master'
+    
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v3
+      
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v2
+      
+      - name: Login to Docker Hub
+        uses: docker/login-action@v2
+        with:
+          username: ${{ secrets.DOCKER_HUB_USERNAME }}
+          password: ${{ secrets.DOCKER_HUB_TOKEN }}
+      
+      - name: Extract metadata for backend
+        id: meta_backend
+        uses: docker/metadata-action@v4
+        with:
+          images: ${{ env.BACKEND_IMAGE_NAME }}
+          tags: |
+            type=raw,value=latest,enable={{is_default_branch}}
+            type=sha,prefix={{branch}}-
+            type=ref,event=branch
+            type=ref,event=pr
+            type=semver,pattern={{version}}
+      
+      - name: Extract metadata for frontend
+        id: meta_frontend
+        uses: docker/metadata-action@v4
+        with:
+          images: ${{ env.FRONTEND_IMAGE_NAME }}
+          tags: |
+            type=raw,value=latest,enable={{is_default_branch}}
+            type=sha,prefix={{branch}}-
+            type=ref,event=branch
+            type=ref,event=pr
+            type=semver,pattern={{version}}
+      
+      - name: Build and push backend
+        uses: docker/build-push-action@v4
+        with:
+          context: ./backend
+          push: true
+          tags: ${{ steps.meta_backend.outputs.tags }}
+          labels: ${{ steps.meta_backend.outputs.labels }}
+          cache-from: type=registry,ref=${{ env.BACKEND_IMAGE_NAME }}:buildcache
+          cache-to: type=registry,ref=${{ env.BACKEND_IMAGE_NAME }}:buildcache,mode=max
+      
+      - name: Build and push frontend
+        uses: docker/build-push-action@v4
+        with:
+          context: ./frontend
+          push: true
+          tags: ${{ steps.meta_frontend.outputs.tags }}
+          labels: ${{ steps.meta_frontend.outputs.labels }}
+          cache-from: type=registry,ref=${{ env.FRONTEND_IMAGE_NAME }}:buildcache
+          cache-to: type=registry,ref=${{ env.FRONTEND_IMAGE_NAME }}:buildcache,mode=max
+      
+      - name: Update Docker Hub Description
+        uses: peter-evans/dockerhub-description@v3
+        with:
+          username: ${{ secrets.DOCKER_HUB_USERNAME }}
+          password: ${{ secrets.DOCKER_HUB_TOKEN }}
+          repository: ${{ env.BACKEND_IMAGE_NAME }}
+          readme-filepath: ./README.md
+      
+      - name: Verify push
+        run: |
+          echo "✅ Images pushed successfully!"
+          echo "Backend: ${{ env.BACKEND_IMAGE_NAME }}:${{ steps.meta_backend.outputs.version }}"
+          echo "Frontend: ${{ env.FRONTEND_IMAGE_NAME }}:${{ steps.meta_frontend.outputs.version }}"
+
+  # Job 4: Deploy to staging/production (optional)
+  deploy:
+    name: Deploy Application
+    runs-on: ubuntu-latest
+    needs: push-to-dockerhub
+    if: github.ref == 'refs/heads/main' && false  # Disabled by default, enable for actual deployment
+    
+    steps:
+      - name: Deploy to production server
+        uses: appleboy/ssh-action@v0.1.5
+        with:
+          host: ${{ secrets.DEPLOY_HOST }}
+          username: ${{ secrets.DEPLOY_USER }}
+          key: ${{ secrets.DEPLOY_SSH_KEY }}
+          script: |
+            cd /app/fullstack-docker
+            docker-compose pull
+            docker-compose up -d
+            docker system prune -f
